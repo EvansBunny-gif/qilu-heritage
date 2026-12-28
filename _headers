@@ -1,0 +1,7 @@
+/*
+  Permissions-Policy: camera=(self), microphone=()
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+/source/*
+  Content-Type: text/plain; charset=utf-8

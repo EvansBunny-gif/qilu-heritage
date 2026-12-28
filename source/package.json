@@ -1,0 +1,14 @@
+{
+  "devDependencies": {
+    "playwright-core": "1.66.1",
+    "vite": "8.4.6"
+  },
+  "dependencies": {
+    "three": "0.132.2"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node pose.test.mjs",
+    "build": "vite build --base=./ && node package-lab.mjs"
+  }
+}
