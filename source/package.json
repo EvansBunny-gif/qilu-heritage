@@ -8,7 +8,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node pose.test.mjs",
+    "test": "node pose.test.mjs && node anchor.test.mjs",
     "build": "vite build --base=./ && node package-lab.mjs"
   }
 }

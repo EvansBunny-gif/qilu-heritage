@@ -1,5 +1,6 @@
 ﻿import * as T from 'three'
 import {cameraWorld, calibrate} from './pose.mjs'
+import {AnchorManager, screenPoint, size, texture} from './anchor.mjs'
 
 const $ = selector => document.querySelector(selector)
 const video = $('video'), start = $('#start'), stop = $('#stop'), stage = $('section')
@@ -38,7 +39,11 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
   }
   start.textContent = '启动后置摄像头'
   stop.disabled = true
-  $('#info').textContent = 'M05'
+  $('#info').textContent = 'M06'
+  $('#reset').disabled = $('#point').disabled = true
+  $('#point').checked = false
+  $('#debug').textContent = ''
+  stage.onclick = $('#reset').onclick = $('#point').onchange = null
   status('未启动', message)
 }
 
@@ -95,43 +100,79 @@ async function begin() {
     const camera = new T.PerspectiveCamera()
     calibrate(camera, alva.intrinsics)
     const scene = new T.Scene()
-    const cube = s.cube = new T.Mesh(new T.BoxGeometry(1.4,1.4,1.4),new T.MeshStandardMaterial({color:0xff903d}))
-    cube.rotation.set(.24,.48,.07)
+    const geometry = new T.BoxGeometry(size,size,size).translate(0,size/2,0)
+    const cube = s.cube = new T.Mesh(geometry,new T.MeshStandardMaterial({color:0xff903d}))
+    cube.matrixAutoUpdate = cube.visible = false
     const light = new T.DirectionalLight(0xfff3d6,1.3)
     light.position.set(3,5,2)
     scene.add(cube, light, new T.HemisphereLight(0xffffff,0x835130,.75))
     clearTimeout(s.timeout)
     s.phase = '跟踪'
     status('初始化','对准书架等静物，缓慢横移，保持画面有重叠。')
-    let previous = -1, placed = false, lost = false, losses = 0
+    const manager = new AnchorManager()
+    const point = $('#point'), debug = $('#debug')
+    let previous = -1, lastFrame = performance.now()
     let since = performance.now(), frames = 0
     const world = new T.Matrix4()
+    function draw() {
+      const {state,anchor,first,surface,streak,cells,samples,angle,step,message} = manager
+      cube.visible = !!anchor
+      renderer.render(scene,camera)
+      point.disabled = !!anchor || !!first
+      const hints = {
+        初始化:'对准纹理丰富的静物，缓慢横移，保持画面重叠。',
+        跟踪丢失:'旧坐标系已失效。对准有纹理的原场景缓慢移动，稳定后重新放置。',
+        已锚定:anchor?.mode+' · 移动手机观察。再次放置请先重置。',
+        可放置:first?'双视角 · 横移手机后再次点选同一实体点。':
+          surface?'地图候选面（未验证落地）· 点击画面中的目标位置。':
+          '双视角世界点（非平面）· 先点选清晰的实体角点。'
+      }
+      if ($('#state').textContent!==state || $('#hint').textContent!==(message || hints[state]))
+        status(state,message || hints[state])
+      if(!debug.hidden) {
+        const fmt = values => values.map(x=>x.toFixed(3)).join(' ')
+        debug.textContent = '连续 '+streak+' 帧 · 纹理 '+cells+'/12 · 平面 '+samples+'/3'+
+          '\n帧间位移 '+step.toFixed(3)+' · 转角 '+(angle*180/Math.PI).toFixed(1)+'°'+
+          (manager.last?'\n相机中心 '+fmt(manager.last.elements.slice(12,15)):'')+
+          (anchor?'\n'+anchor.id+' '+anchor.modelId+' '+anchor.placedAt+'\nT_wa 列主序 '+fmt(anchor.world):'')
+      }
+    }
+    $('#reset').disabled = point.disabled = false
+    $('#reset').onclick = point.onchange = () => {
+      manager.reset()
+      manager.forcePoint = point.checked
+      draw()
+    }
+    stage.onclick = e => {
+      if(performance.now()-lastFrame>750) return
+      const ndc = screenPoint(e.clientX,e.clientY,canvas.getBoundingClientRect(),w,h)
+      const anchor = manager.place(ndc,camera)
+      if(anchor) {
+        cube.matrix.fromArray(anchor.world)
+        cube.matrixWorldNeedsUpdate = true
+      }
+      draw()
+    }
     function tick(now) {
       if (active !== s) return
       try {
+        if(now-lastFrame>750 && manager.last) {
+          manager.lose()
+          draw()
+        }
         if (video.readyState >= 2 && previous !== video.currentTime) {
           if (video.videoWidth !== s.vw || video.videoHeight !== s.vh) return rotated()
           previous = video.currentTime
           s.ctx.drawImage(video,0,0,w,h)
-          const pose = alva.findCameraPose(s.ctx.getImageData(0,0,w,h))
-          cube.visible = !!pose
-          if (pose) {
-            cameraWorld(pose,world).decompose(camera.position,camera.quaternion,camera.scale)
-            if (!placed) {
-              cube.position.set(0,0,-7).applyMatrix4(world)
-              placed = true
-            }
-            lost = false
-            status('跟踪','缓慢横移、靠近或绕行，观察橙色立方体。')
-          } else if (placed && !lost) {
-            losses++
-            lost = true
-            status('丢失','返回原视角缓慢移动。无法恢复时请重启跟踪。')
-          }
-          renderer.render(scene,camera)
+          lastFrame = now
+          const frame = s.ctx.getImageData(0,0,w,h)
+          const pose = alva.findCameraPose(frame)
+          manager.update(pose && cameraWorld(pose,world),texture(frame),()=>alva.findPlane(80))
+          if(manager.last) world.decompose(camera.position,camera.quaternion,camera.scale)
+          draw()
           frames++
           if (now-since >= 1000) {
-            $('#info').textContent = Math.round(frames*1000/(now-since))+' FPS · 丢失 '+losses
+            $('#info').textContent = Math.round(frames*1000/(now-since))+' FPS · 丢失 '+manager.losses
             since = now
             frames = 0
           }
@@ -147,6 +188,10 @@ function rotated() {
   if (active) end('方向或视频尺寸已改变，请保持新方向并重新启动。')
 }
 start.onclick = begin
+$('#toggle').onchange = e => {
+  $('#debug').hidden = !e.target.checked
+  $('#debug').textContent = ''
+}
 stop.onclick = () => end()
 window.addEventListener('orientationchange',rotated)
 screen.orientation?.addEventListener('change',rotated)

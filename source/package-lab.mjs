@@ -13,7 +13,7 @@ copyFileSync('vendor/NOTICE.txt','dist/NOTICE.txt')
 cpSync('vendor/AlvaAR/src','dist/source/AlvaAR/src',{recursive:true})
 for(const name of ['README.md','LICENSE']) copyFileSync('vendor/AlvaAR/'+name,'dist/source/AlvaAR/'+name)
 copyFileSync('node_modules/three/LICENSE','dist/source/three-LICENSE.txt')
-for(const name of ['lab.js','pose.mjs','index.html','package.json','package-lock.json','package-lab.mjs']) copyFileSync(name,'dist/source/'+name)
+for(const name of ['lab.js','pose.mjs','anchor.mjs','index.html','package.json','package-lock.json','package-lab.mjs']) copyFileSync(name,'dist/source/'+name)
 writeFileSync('dist/source/files.txt',readdirSync('dist/source',{recursive:true}).join('\n').replaceAll('\\','/'))
 writeFileSync('dist/_headers',`/*
   Permissions-Policy: camera=(self), microphone=()
