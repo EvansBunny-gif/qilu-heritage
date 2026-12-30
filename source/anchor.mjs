@@ -172,12 +172,12 @@ export class AnchorManager {
     if(lost) this.state='跟踪丢失'
   }
 
-  update(world,cells,findPlane) {
+  update(world,cells,findPlane,invalid=false) {
     this.preview=null
     this.sampled=false
     this.jump=null
     if(!rigid(world))
-      return this.lose()
+      return this.lose(world||invalid?'非法位姿矩阵':'上游空位姿')
     const eye=position(world)
     if(this.last) {
       this.step=eye.distanceTo(position(this.last))
@@ -331,11 +331,6 @@ export class AnchorManager {
     this.state='已锚定'
     return this.anchor
   }
-}
-
-export function newFrame(last,meta,time){
-  if(!meta)return last.time!==time
-  return last.mediaTime!==meta.mediaTime && last.presentedFrames!==meta.presentedFrames
 }
 
 export const limits={
