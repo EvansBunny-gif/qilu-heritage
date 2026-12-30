@@ -4,6 +4,7 @@ import {AnchorManager, screenPoint, size, texture} from './anchor.mjs'
 
 const $ = selector => document.querySelector(selector)
 const video = $('video'), start = $('#start'), stop = $('#stop'), stage = $('section')
+$('#version').textContent='M06-S1 · '+import.meta.url.split('/').pop()
 let active
 
 function status(state, hint) {
@@ -39,11 +40,10 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
   }
   start.textContent = '启动后置摄像头'
   stop.disabled = true
-  $('#info').textContent = 'M06'
-  $('#reset').disabled = $('#point').disabled = true
-  $('#point').checked = false
+  $('#info').textContent = 'M06-S1'
+  $('#reset').disabled = true
   $('#debug').textContent = ''
-  stage.onclick = $('#reset').onclick = $('#point').onchange = null
+  stage.onclick = $('#reset').onclick = null
   status('未启动', message)
 }
 
@@ -108,43 +108,54 @@ async function begin() {
     scene.add(cube, light, new T.HemisphereLight(0xffffff,0x835130,.75))
     clearTimeout(s.timeout)
     s.phase = '跟踪'
-    status('初始化','对准书架等静物，缓慢横移，保持画面有重叠。')
+    status('初始化','请缓慢移动手机，继续扫描桌面')
     const manager = new AnchorManager()
-    const point = $('#point'), debug = $('#debug')
+    const debug = $('#debug')
     let previous = -1, lastFrame = performance.now()
     let since = performance.now(), frames = 0
     const world = new T.Matrix4()
     function draw() {
-      const {state,anchor,first,surface,streak,cells,samples,angle,step,message} = manager
-      cube.visible = !!anchor
+      const {state,anchor,preview,streak,cells,quality:q,angle,step,message} = manager
+      cube.visible = state==='已锚定'
       renderer.render(scene,camera)
-      point.disabled = !!anchor || !!first
-      const hints = {
-        初始化:'对准纹理丰富的静物，缓慢横移，保持画面重叠。',
-        跟踪丢失:'旧坐标系已失效。对准有纹理的原场景缓慢移动，稳定后重新放置。',
-        已锚定:anchor?.mode+' · 移动手机观察。再次放置请先重置。',
-        可放置:first?'双视角 · 横移手机后再次点选同一实体点。':
-          surface?'地图候选面（未验证落地）· 点击画面中的目标位置。':
-          '双视角世界点（非平面）· 先点选清晰的实体角点。'
+      const ctx=s.ctx
+      if(s.painted) ctx.putImageData(s.frame,0,0)
+      s.painted=!!preview
+      if(preview) {
+        ctx.beginPath()
+        for(const p of preview.outline) ctx.lineTo((1+p.x)*w/2,(1-p.y)*h/2)
+        ctx.closePath()
+        ctx.fillStyle='rgba(36,255,195,.32)'
+        ctx.strokeStyle='#adffdf'
+        ctx.lineWidth=2
+        ctx.fill()
+        ctx.stroke()
       }
-      if ($('#state').textContent!==state || $('#hint').textContent!==(message || hints[state]))
-        status(state,message || hints[state])
+      const hint=preview ? '候选面，水平未确认 · 轻点高亮区一次。范围为估计值，不代表桌面边界。' :
+        cube.visible ? '候选面，水平未确认 · 移动手机观察。再次放置请先重置。' :
+        '请缓慢移动手机，继续扫描桌面'
+      status(state,message ? message+(preview?' · 候选面，水平未确认。高亮范围为估计值，不代表桌面边界。':'') : hint)
       if(!debug.hidden) {
         const fmt = values => values.map(x=>x.toFixed(3)).join(' ')
-        debug.textContent = '连续 '+streak+' 帧 · 纹理 '+cells+'/12 · 平面 '+samples+'/3'+
+        debug.textContent = '连续 '+streak+' 帧 · 纹理 '+cells+'/12 · '+manager.reason+
+          '\n有效 '+(q.valid??0)+'/'+(q.total??0)+' · 一致样本 '+(q.count??0)+'/'+(q.total??0)+' ('+Math.round(100*(q.ratio??0))+'%)'+
+          ' 角度 '+(q.angle?.toFixed(2)??'-')+'° 偏移 '+(q.offset?.toFixed(3)??'-')+
+          '\n交点波动 '+(q.jitter?.toFixed(3)??'-')+
           '\n帧间位移 '+step.toFixed(3)+' · 转角 '+(angle*180/Math.PI).toFixed(1)+'°'+
           (manager.last?'\n相机中心 '+fmt(manager.last.elements.slice(12,15)):'')+
-          (anchor?'\n'+anchor.id+' '+anchor.modelId+' '+anchor.placedAt+'\nT_wa 列主序 '+fmt(anchor.world):'')
+          (anchor?'\n'+anchor.id+' '+anchor.modelId+' '+anchor.mode+' '+anchor.placedAt+'\nT_wa 列主序 '+fmt(anchor.world):'')
       }
     }
-    $('#reset').disabled = point.disabled = false
-    $('#reset').onclick = point.onchange = () => {
+    $('#reset').disabled = false
+    $('#reset').onclick = () => {
       manager.reset()
-      manager.forcePoint = point.checked
       draw()
     }
     stage.onclick = e => {
-      if(performance.now()-lastFrame>750) return
+      if(performance.now()-lastFrame>750) {
+        manager.lose('视频超时')
+        return draw()
+      }
       const ndc = screenPoint(e.clientX,e.clientY,canvas.getBoundingClientRect(),w,h)
       const anchor = manager.place(ndc,camera)
       if(anchor) {
@@ -165,10 +176,15 @@ async function begin() {
           previous = video.currentTime
           s.ctx.drawImage(video,0,0,w,h)
           lastFrame = now
-          const frame = s.ctx.getImageData(0,0,w,h)
+          s.painted=false
+          const frame = s.frame = s.ctx.getImageData(0,0,w,h)
           const pose = alva.findCameraPose(frame)
           manager.update(pose && cameraWorld(pose,world),texture(frame),()=>alva.findPlane(80))
-          if(manager.last) world.decompose(camera.position,camera.quaternion,camera.scale)
+          if(manager.last) {
+            world.decompose(camera.position,camera.quaternion,camera.scale)
+            camera.updateMatrixWorld()
+            manager.prepare(camera)
+          }
           draw()
           frames++
           if (now-since >= 1000) {
