@@ -1,4 +1,4 @@
-﻿import {mkdirSync,copyFileSync,cpSync,readdirSync,writeFileSync,readFileSync} from 'node:fs'
+import {mkdirSync,copyFileSync,cpSync,readdirSync,writeFileSync,readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 const alva='vendor/AlvaAR/examples/public/assets/alva_ar.js'
 if(createHash('sha256').update(readFileSync(alva)).digest('hex')!=='94e95644869c899ee89608f1b812a9df0ef13eb8b34df008ec518fea1643f779') throw Error('AlvaAR 文件校验失败')
@@ -9,7 +9,7 @@ const home = readFileSync('dist/index.html','utf8')
 writeFileSync('dist/ar-lab/index.html',home.replace('<html lang="zh-CN">','<html lang="zh-CN"><base href="../">'))
 writeFileSync('dist/.nojekyll','')
 copyFileSync(alva,'dist/vendor/alva_ar.js')
-writeFileSync('dist/NOTICE.txt',readFileSync('vendor/NOTICE.txt','utf8').replace(/M06(?!-S1)/g,'M06-S1'))
+writeFileSync('dist/NOTICE.txt',readFileSync('vendor/NOTICE.txt','utf8').replace(/M06(?:-S[12])?/g,'M06-S2'))
 cpSync('vendor/AlvaAR/src','dist/source/AlvaAR/src',{recursive:true})
 for(const name of ['README.md','LICENSE']) copyFileSync('vendor/AlvaAR/'+name,'dist/source/AlvaAR/'+name)
 copyFileSync('node_modules/three/LICENSE','dist/source/three-LICENSE.txt')
