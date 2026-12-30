@@ -1,11 +1,21 @@
 import {observeVideo} from './frames.mjs'
 import * as T from 'three'
 import {cameraWorld, calibrate} from './pose.mjs'
-import {AnchorManager, screenPoint, size, texture, boundary, limits} from './anchor.mjs'
+import {AnchorManager, screenPoint, size, texture, boundary, limits, States} from './anchor.mjs'
 
 const $ = selector => document.querySelector(selector)
 const video = $('video'), start = $('#start'), stop = $('#stop'), stage = $('section')
-$('#version').textContent='M06-S3 · '+import.meta.url.split('/').pop()
+const version='M06-S4'
+$('#version').textContent=version+' · '+import.meta.url.split('/').pop()
+const hints={
+  [States.INITIALIZING]:'正在建立空间地图，请缓慢移动手机。',
+  [States.SCANNING]:'请对准有纹理的桌面，缓慢左右移动手机。',
+  [States.CANDIDATE]:'已发现候选面，请保持平稳。',
+  [States.STABLE]:'请点击绿色区域放置展品。',
+  [States.DEGRADED]:'正在重新确认平面。',
+  [States.ANCHORED]:'展品已放置，可移动手机从不同角度观察。',
+  [States.LOST]:'空间跟踪已中断，请重新扫描。'
+}
 let active,stats
 $('#copy').onclick=async()=>{
   if(!stats)return
@@ -26,13 +36,6 @@ function record(stage,reason,details){
   group.counts[reason]=(group.counts[reason]??0)+1
   group.examples[reason]??={frame:stats.frames,...details}
 }
-function advice(reason){
-  if(/上游|纹理|矩阵|位姿中断/.test(reason))return '对准有纹理的静止桌面，补光并缓慢横移'
-  if(/掠射|反向|过近|距离|面距/.test(reason))return '提高机位，向下拍摄桌面'
-  if(/不可见|面积|范围/.test(reason))return '让目标靠近画面中心'
-  return '请缓慢移动手机，继续扫描桌面'
-}
-
 function status(state, hint) {
   $('#state').textContent = state
   $('#hint').textContent = hint
@@ -51,6 +54,7 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
     s.monitor?.stop()
     if(stats)stats.exit=message
     clearTimeout(s.timeout)
+    clearTimeout(s.previewTimer)
     s.stream?.getTracks().forEach(t => { t.onended = null; t.stop() })
     video.onresize=null
     video.pause()
@@ -69,7 +73,7 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
   }
   start.textContent = '启动后置摄像头'
   stop.disabled = true
-  $('#info').textContent = 'M06-S3'
+  $('#info').textContent = version
   $('#reset').disabled = true
   $('#debug').textContent = ''
   stage.onpointerdown = stage.onpointerup = stage.onclick = $('#reset').onclick = null
@@ -171,7 +175,7 @@ async function begin() {
     s.phase = '跟踪'
     s.phase='跟踪采样'
     status(stats.media.problem?'媒体异常':'初始化',stats.media.problem||'请缓慢移动手机，继续扫描桌面')
-    const manager = new AnchorManager(true)
+    const manager = new AnchorManager()
     let down,up,epoch=0
     function viewport(){
       const rect=video.getBoundingClientRect()
@@ -185,14 +189,14 @@ async function begin() {
     function draw() {
       const {state,anchor,preview,streak,cells,quality:q,angle,step,message} = manager
       const clock=performance.now()
-      if(preview)stats.since??=clock
+      if(preview?.ready)stats.since??=clock
       else if(stats.since!=null){
         const ms=clock-stats.since
         stats.visibleMs=(stats.visibleMs??0)+ms
         stats.longestMs=Math.max(stats.longestMs??0,ms)
         delete stats.since
       }
-      cube.visible = state==='已锚定'
+      cube.visible = state===States.ANCHORED
       renderer.render(scene,camera)
       const ctx=s.ctx
       ctx.clearRect(0,0,w,h)
@@ -200,19 +204,18 @@ async function begin() {
         ctx.beginPath()
         for(const p of preview.outline) ctx.lineTo((1+p.x)*w/2,(1-p.y)*h/2)
         ctx.closePath()
-        ctx.fillStyle='rgba(36,255,195,.32)'
-        ctx.strokeStyle='#adffdf'
+        ctx.fillStyle=preview.ready?'rgba(36,255,160,.34)':state===States.DEGRADED?'rgba(245,193,112,.12)':'rgba(220,240,255,.15)'
+        ctx.strokeStyle=preview.ready?'#adffdf':state===States.DEGRADED?'#f5c178':'#d4ebf4'
         ctx.lineWidth=2
+        ctx.setLineDash(state===States.DEGRADED?[6,5]:[])
         ctx.fill()
         ctx.save()
         ctx.clip()
         ctx.stroke()
         ctx.restore()
       }
-      const hint=preview ? '候选面，水平未确认 · 轻点绿色填充区一次。估计范围，非桌面边界。' :
-        cube.visible ? '候选面，水平未确认 · 移动手机观察。再次放置请先重置。' :
-        manager.reason+' · '+advice(manager.reason)
-      status(state,message ? message+(preview?' · 候选面，水平未确认。高亮范围为估计值，不代表桌面边界。':'') : hint)
+      const hint=message||hints[state]
+      status(state,hint+(preview||cube.visible?' 候选面，水平未确认。显示范围为估计值。':''))
       if(stats.media.fallback)$('#hint').textContent+=' · '+stats.media.fallback+'，已回退采样'
       if(stats.media.problem)status('媒体异常',stats.media.problem+'，已暂停放置')
       if(!debug.hidden) {
@@ -230,12 +233,13 @@ async function begin() {
     $('#reset').disabled = false
     $('#reset').onclick = () => {
       epoch++
+      down=up=null
       manager.reset()
       draw()
     }
     stage.onpointerdown=e=>{
       up=null
-      down={epoch,frame:stats.frames,ready:!!manager.preview,id:e.pointerId}
+      down={epoch,frame:stats.frames,ready:!!manager.preview?.ready,id:e.pointerId}
     }
     stage.onpointerup=e=>{
       if(down?.id===e.pointerId)up={x:e.clientX,y:e.clientY}
@@ -246,18 +250,17 @@ async function begin() {
       const ndc=screenPoint(x,y,rect,s.vw,s.vh)
       const d=boundary(ndc,manager.preview?.outline,width,height)
       const detail={down:down?.frame,frame:stats.frames,x,y,click:[e.clientX,e.clientY],pad:[(rect.width-width)/2,(rect.height-height)/2],boundary:d}
-      const expired=down&&(!down.ready||down.epoch!==epoch)
+      const expired=!down?.ready||down.epoch!==epoch||manager.preview?.width!==width||manager.preview?.height!==height
       down=up=null
       const reason=s.monitor.unavailable()||stats.media.problem
       if(reason||performance.now()-lastFrame>limits.timeoutMs)return s.interrupt(reason||'采样超时')
       if(manager.anchor)return
-      if(manager.preview&&performance.now()-s.sampleTime>250){manager.clearSurface();manager.state='扫描中';manager.reason='候选已过期'}
-      if(expired&&manager.preview){
+      if(expired&&manager.preview?.ready){
         record('click','预览已变化',detail)
         manager.message='预览已变化，请点击高亮区域'
         return draw()
       }
-      const anchor = manager.place(ndc,camera)
+      const anchor = manager.place(ndc,camera,performance.now())
       stats.lastClick=detail
       record('click',anchor?'通过':manager.preview?manager.reason:'无有效预览',detail)
       if(anchor) {
@@ -281,27 +284,36 @@ async function begin() {
         const frame=sampler.getImageData(0,0,w,h)
         const pose = alva.findCameraPose(frame)
         const cells=texture(frame)
-        if(manager.surface&&started-s.sampleTime>250)manager.clearSurface()
-        const wasReady=!!manager.preview
+        const wasReady=!!manager.preview?.ready
         const validShape=pose?.length===16&&pose.every(Number.isFinite)
-        manager.update(validShape?cameraWorld(pose,world):null,cells,()=>alva.findPlane(80),!!pose&&!validShape)
+        manager.update(validShape?cameraWorld(pose,world):null,cells,()=>alva.findPlane(80),!!pose&&!validShape,started)
         record('tracking',!pose?'上游空位姿':!manager.last?manager.reason:cells<4?'弱纹理':'通过',{cells,step:manager.step,angle:manager.angle,...manager.jump})
         if(manager.last&&cells>=4){
           stats.valid=(stats.valid??0)+1
           stats.longestStreak=Math.max(stats.longestStreak??0,manager.streak)
           if(manager.streak>1)stats.continuous=(stats.continuous??0)+1
         }
-        if(manager.sampled)s.sampleTime=started
         if(manager.sampled)record('window',manager.sampleReason,manager.quality)
         if(manager.last) {
           world.decompose(camera.position,camera.quaternion,camera.scale)
           camera.updateMatrixWorld()
           const {width,height}=viewport()
           manager.prepare(camera,width,height)
-          if(manager.surface&&manager.streak>=12)record('preview',manager.reason,manager.quality)
+          if(manager.surface&&manager.streak>=limits.poseFrames)record('preview',manager.reason,manager.quality)
         }
-        if(wasReady&&!manager.preview)epoch++
-        if(manager.preview)stats.firstHighlightMs??=now-stats.first
+        if(wasReady&&!manager.preview?.ready)epoch++
+        if(manager.preview)stats.firstCandidateMs??=now-stats.first
+        if(manager.preview?.ready)stats.firstHighlightMs??=now-stats.first
+        clearTimeout(s.previewTimer)
+        if(manager.preview){
+          const expiry=manager.preview.ready?manager.supportTime+limits.freshMs:started+limits.freshMs
+          s.previewTimer=setTimeout(()=>{
+            manager.preview=null
+            if(manager.state===States.STABLE)manager.state=States.DEGRADED
+            epoch++
+            draw()
+          },Math.max(0,expiry-performance.now()))
+        }
         stats.losses=manager.losses
         draw()
         stats.lastProcessingMs=performance.now()-started
