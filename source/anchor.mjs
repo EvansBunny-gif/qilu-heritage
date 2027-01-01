@@ -41,7 +41,7 @@ export function candidate(p, eye,q) {
   return q.distance>.25 ? {plane,center} : null
 }
 
-const scan='请缓慢移动手机，继续扫描桌面'
+const scan='请带入桌沿并缓慢左右移动，继续扫描桌面'
 const degrees=180/Math.PI
 
 function rigid(world) {
@@ -134,6 +134,8 @@ export function boundary(p,outline,w,h){
 }
 
 function lock(surface,time) {
+  surface.support?.forEach(p=>Object.freeze(p))
+  if(surface.support)Object.freeze(surface.support)
   for(const v of [surface,...surface.group]){
     Object.freeze(v.center)
     Object.freeze(v.plane.normal)
@@ -152,7 +154,8 @@ export const States=Object.freeze({
 const S=States
 export const limits=Object.freeze({
   cells:4,step:1,rotation:.35,pairDegrees:12,
-  sampleMs:33,windowMs:700,cosine:.15,range:[.5,100],area:120,inradius:4,timeoutMs:750
+  sampleMs:33,windowMs:700,cosine:.15,range:[.5,100],area:120,inradius:4,timeoutMs:750,
+  weakGraceMs:250,recoveryMs:120
 })
 
 export class AnchorManager {
@@ -169,8 +172,10 @@ export class AnchorManager {
   reset() {
     this.clearSurface()
     this.anchor=this.last=null
-    this.streak=this.cells=this.step=this.angle=this.weak=0
+    this.streak=this.cells=this.step=this.angle=0
     this.lastTime=null
+    this.weakSince=this.recoverSince=null
+    this.limited=false
     this.state=S.INITIALIZING
     this.reason='等待位姿'
   }
@@ -183,7 +188,7 @@ export class AnchorManager {
     if(lost) this.state=S.LOST
   }
 
-  update(world,cells,findPlane,invalid=false,now=performance.now()) {
+  update(world,cells,findPlane,invalid=false,now=performance.now(),detectVisual,up) {
     this.preview=null
     this.sampled=false
     this.jump=null
@@ -202,16 +207,23 @@ export class AnchorManager {
     this.cells=cells
     this.last=world.clone()
     this.lastTime=now
-    if(!Number.isFinite(cells) || cells<limits.cells) {
-      this.pending=this.provisional=null
-      this.streak=0
+    const floor=this.surface?.textureBaseline??limits.cells
+    const weak=!Number.isFinite(cells)||cells<floor
+    if(weak){
+      this.weakSince??=now
+      this.recoverSince=null
+      if(this.surface&&now-this.weakSince>=limits.weakGraceMs)this.limited=true
+    }else{
+      this.weakSince=null
+      this.recoverSince??=now
+      if(now-this.recoverSince>=limits.recoveryMs)this.limited=false
+    }
+    this.streak++
+    if(this.limited){
       this.state=S.DEGRADED
-      this.reason='纹理不足'
-      if(++this.weak>=3) this.lose('持续弱纹理')
+      this.reason='跟踪质量暂低，请放慢移动'
       return
     }
-    this.weak=0
-    this.streak++
     if(this.anchor) {
       if(this.streak>=3) {
         this.state=S.ANCHORED
@@ -227,9 +239,23 @@ export class AnchorManager {
     this.sampleTime=now
     this.sampled=true
     this.quality={}
+    this.pending=detectVisual?.()??null
+    if(this.pending){
+      this.quality={source:'visual',inliers:this.pending.inliers}
+      this.sampleReason='通过'
+      return
+    }
+    if(!findPlane||weak){
+      this.reason=this.sampleReason=weak?'全局纹理评分偏低':'等待多帧桌面观测'
+      return
+    }
     const previous=this.provisional
-    const sample=candidate(findPlane?.(),eye,this.quality)
-    this.pending=null
+    const sample=candidate(findPlane(),eye,this.quality)
+    if(sample&&(up===null||up&&Math.abs(sample.plane.normal.dot(up))<.94)){
+      this.provisional=null
+      this.reason=this.sampleReason=up?'候选面倾角超限':'等待可信重力方向'
+      return
+    }
     if(previous&&now-previous.time>o.windowMs)this.provisional=null
     if(sample){
       sample.time=now
@@ -255,7 +281,7 @@ export class AnchorManager {
 
   prepare(camera,w=640,h=640) {
     this.preview=null
-    if(this.anchor || !this.streak)return
+    if(this.anchor || !this.streak || this.limited)return
     const surface=this.surface??this.pending??this.provisional
     if(!surface)return
     const {center,plane,group}=surface
@@ -279,7 +305,13 @@ export class AnchorManager {
       points=clip(points,x=>axis.dot(x.clone().sub(eye))-o.range[0])
     }
     const viewPassed=points.length>0
-    if(group){
+    if(surface.support){
+      for(let i=0;i<surface.support.length;i++){
+        const a=surface.support[i],b=surface.support[(i+1)%surface.support.length]
+        const inward=new V().crossVectors(plane.normal,b.clone().sub(a)).normalize()
+        points=clip(points,x=>inward.dot(x.clone().sub(a))-size/Math.sqrt(2))
+      }
+    }else if(group){
       for(const v of group){
         const extent=1.6-size/Math.sqrt(2)
         const support=plane.projectPoint(v.center,new V())
@@ -306,7 +338,10 @@ export class AnchorManager {
       return
     }
     if(!this.surface&&group){
+      // 视觉路径已独立验证局部特征。全局评分只衡量相对锁面时的下降。
+      if(surface.source==='visual')surface.textureBaseline=Math.min(this.cells,limits.cells)
       this.surface=lock(surface,this.lastTime)
+      this.weakSince=null
       this.pending=this.provisional=null
     }
     this.preview={center,orientation,outline,ready:!!this.surface,width:w,height:h}

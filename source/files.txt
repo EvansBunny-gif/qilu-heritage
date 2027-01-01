@@ -8,6 +8,7 @@ package-lock.json
 package.json
 pose.mjs
 three-LICENSE.txt
+visual-plane.mjs
 AlvaAR/LICENSE
 AlvaAR/README.md
 AlvaAR/src

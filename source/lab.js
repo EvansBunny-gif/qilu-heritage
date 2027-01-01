@@ -2,14 +2,15 @@ import {observeVideo} from './frames.mjs'
 import * as T from 'three'
 import {cameraWorld, calibrate} from './pose.mjs'
 import {AnchorManager, screenPoint, size, texture, boundary, limits, States} from './anchor.mjs'
+import {VisualPlaneDetector} from './visual-plane.mjs'
 
 const $ = selector => document.querySelector(selector)
 const video = $('video'), start = $('#start'), stop = $('#stop'), stage = $('section')
-const version='M06-S5'
+const version='M06-S6'
 $('#version').textContent=version+' · '+import.meta.url.split('/').pop()
 const hints={
   [States.INITIALIZING]:'正在建立空间地图，请缓慢移动手机。',
-  [States.SCANNING]:'请对准有纹理的桌面，缓慢左右移动手机。',
+  [States.SCANNING]:'请带入桌沿并缓慢左右移动。',
   [States.CANDIDATE]:'正在比对桌面，请缓慢移动手机。',
   [States.STABLE]:'已锁定，点击绿色区域放置。桌面移动后请重新扫描。',
   [States.DEGRADED]:'请看回原区域，或重新扫描。',
@@ -52,6 +53,8 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
   active = null
   if (s) {
     s.monitor?.stop()
+    s.motion?.abort()
+    s.finish?.()
     if(stats)stats.exit=message
     clearTimeout(s.timeout)
     s.stream?.getTracks().forEach(t => { t.onended = null; t.stop() })
@@ -75,7 +78,7 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
   $('#info').textContent = version
   $('#reset').disabled = true
   $('#debug').textContent = ''
-  stage.onpointerdown = stage.onpointerup = stage.onclick = $('#reset').onclick = null
+  stage.onpointerdown = stage.onpointerup = stage.onpointercancel = stage.onclick = $('#reset').onclick = null
   status('未启动', message)
 }
 
@@ -95,13 +98,32 @@ async function begin() {
   if (!isSecureContext) return end('请通过受信任的 HTTPS 地址访问。')
   if (!navigator.mediaDevices?.getUserMedia) return end('此浏览器无法访问摄像头，请使用 Safari。')
   const s = active = {phase:'摄像头启动'}
+  const query=new URLSearchParams(location.search)
+  const mode=['alva','visual','hybrid'].includes(query.get('detector'))?query.get('detector'):'visual'
   stats={version:$('#version').textContent,frames:0,skipped:0,duplicates:0,limits,
-    baseline:new URLSearchParams(location.search).has('baseline')}
+    baseline:query.has('baseline'),detector:mode,highlights:[],detectorCalls:{visual:0,alva:0}}
   $('#copy').textContent='复制统计'
   start.textContent = '重启跟踪'
   stop.disabled = false
   status('初始化','请允许访问后置摄像头。')
   try {
+    let motion
+    if(!stats.baseline){
+      s.motion=new AbortController()
+      const permission=window.DeviceMotionEvent?.requestPermission?.()
+      permission?.then(value=>{if(active===s)stats.motionPermission=value})
+        .catch(()=>{if(active===s)stats.motionPermission='error'})
+      window.addEventListener('devicemotion',event=>{
+        const a=event.accelerationIncludingGravity,b=event.acceleration
+        if(!a||![a.x,a.y,a.z].every(Number.isFinite))return
+        const axis=new T.Vector3(a.x,a.y,a.z)
+        if(b&&[b.x,b.y,b.z].every(Number.isFinite))axis.sub(new T.Vector3(b.x,b.y,b.z))
+        if(axis.length()<7||axis.length()>12)return
+        const angle=(screen.orientation?.angle??window.orientation??0)*Math.PI/180
+        axis.applyAxisAngle(new T.Vector3(0,0,1),angle)
+        motion={axis,time:performance.now()}
+      },{signal:s.motion.signal})
+    }
     const stream = await navigator.mediaDevices.getUserMedia({
       video:{facingMode:{exact:'environment'},width:{ideal:1280},height:{ideal:720}}, audio:false
     })
@@ -174,7 +196,9 @@ async function begin() {
     s.phase = '跟踪'
     s.phase='跟踪采样'
     status(stats.media.problem?'媒体异常':'初始化',stats.media.problem||'请缓慢移动手机，继续扫描桌面')
-    const manager = new AnchorManager()
+    const manager = new AnchorManager({sampleMs:66})
+    const detector = new VisualPlaneDetector(alva.intrinsics)
+    let scanningSince
     let down,up,epoch=0
     function viewport(){
       const rect=video.getBoundingClientRect()
@@ -185,16 +209,27 @@ async function begin() {
     let lastFrame = performance.now()
     let since = performance.now(), frames = 0
     const world = new T.Matrix4()
+    let interval, interruption
+    function finishHighlight(time,reason) {
+      if(!interval)return
+      interval.durationMs=time-interval.time
+      interval.end=reason
+      stats.visibleMs=(stats.visibleMs??0)+interval.durationMs
+      stats.longestMs=Math.max(stats.longestMs??0,interval.durationMs)
+      interruption={id:interval.id,time}
+      interval=null
+    }
+    s.finish=()=>finishHighlight(performance.now(),stats.exit)
     function draw() {
       const {state,anchor,preview,streak,cells,quality:q,angle,step,message} = manager
       const clock=performance.now()
-      if(preview?.ready)stats.since??=clock
-      else if(stats.since!=null){
-        const ms=clock-stats.since
-        stats.visibleMs=(stats.visibleMs??0)+ms
-        stats.longestMs=Math.max(stats.longestMs??0,ms)
-        delete stats.since
+      if(preview?.ready&&!interval){
+        const id=manager.surface.id
+        interval={id,time:clock,source:manager.surface.source??'alva'}
+        if(interruption)Object.assign(interval,{recoveryMs:clock-interruption.time,samePlane:id===interruption.id})
+        if(stats.highlights.length<200)stats.highlights.push(interval)
       }
+      else if(!preview?.ready)finishHighlight(clock,anchor?'已放置':manager.reason)
       cube.visible = state===States.ANCHORED
       renderer.render(scene,camera)
       const ctx=s.ctx
@@ -214,7 +249,8 @@ async function begin() {
         ctx.restore()
       }
       $('#reset').textContent=anchor?'重置并重新放置':'重新扫描平面'
-      const hint=message||hints[state]
+      const hint=message||(state===States.DEGRADED?manager.reason+'。'+hints[state]:
+        !manager.surface&&stats.motionPermission==='denied'?'请允许 Safari 访问动作与方向，以区分桌面和墙面。':hints[state])
       status(state,hint+(preview||cube.visible?' 候选面，水平未确认。显示范围为估计值。':''))
       if(stats.media.fallback)$('#hint').textContent+=' · '+stats.media.fallback+'，已回退采样'
       if(stats.media.problem)status('媒体异常',stats.media.problem+'，已暂停放置')
@@ -234,29 +270,36 @@ async function begin() {
       epoch++
       down=up=null
       manager.reset()
+      manager.reason='手动重新扫描'
+      detector.reset()
+      scanningSince=undefined
       draw()
     }
     stage.onpointerdown=e=>{
       up=null
-      down={epoch,frame:stats.frames,ready:!!manager.preview?.ready,id:e.pointerId}
+      down=e.isPrimary&&e.button===0?{epoch,frame:stats.frames,plane:manager.surface?.id,
+        ready:!!manager.preview?.ready,id:e.pointerId,x:e.clientX,y:e.clientY}:null
     }
     stage.onpointerup=e=>{
-      if(down?.id===e.pointerId)up={x:e.clientX,y:e.clientY}
+      if(down?.id===e.pointerId&&Math.hypot(e.clientX-down.x,e.clientY-down.y)<=24)
+        up={x:e.clientX,y:e.clientY}
     }
+    stage.onpointercancel=()=>{down=up=null}
     stage.onclick = e => {
       const {rect,width,height}=viewport()
       const {x,y}=up??{x:e.clientX,y:e.clientY}
       const ndc=screenPoint(x,y,rect,s.vw,s.vh)
       const d=boundary(ndc,manager.preview?.outline,width,height)
       const detail={down:down?.frame,frame:stats.frames,x,y,click:[e.clientX,e.clientY],pad:[(rect.width-width)/2,(rect.height-height)/2],boundary:d}
-      const expired=!down?.ready||down.epoch!==epoch||manager.preview?.width!==width||manager.preview?.height!==height
+      const expired=!up||!down?.ready||down.epoch!==epoch||down.plane!==manager.surface?.id||
+        manager.preview?.width!==width||manager.preview?.height!==height
       down=up=null
       const reason=s.monitor.unavailable()||stats.media.problem
       if(reason||performance.now()-lastFrame>limits.timeoutMs)return s.interrupt(reason||'采样超时')
       if(manager.anchor)return
-      if(expired&&manager.preview?.ready){
-        record('click','预览已变化',detail)
-        manager.message='预览已变化，请点击高亮区域'
+      if(expired){
+        record('click',manager.preview?.ready?'触点或预览已失效':'无有效预览',detail)
+        manager.message=manager.preview?.ready?'请重新点击高亮区域':''
         return draw()
       }
       const anchor = manager.place(ndc,camera,performance.now())
@@ -270,7 +313,10 @@ async function begin() {
     }
     s.interrupt=reason=>{
       epoch++
+      down=up=null
       manager.lose(reason)
+      detector.reset()
+      scanningSince=undefined
       draw()
     }
     lastFrame=performance.now()
@@ -285,9 +331,27 @@ async function begin() {
         const cells=texture(frame)
         const wasReady=!!manager.preview?.ready
         const validShape=pose?.length===16&&pose.every(Number.isFinite)
-        manager.update(validShape?cameraWorld(pose,world):null,cells,()=>alva.findPlane(80),!!pose&&!validShape,started)
+        if(validShape)cameraWorld(pose,world)
+        const up=validShape&&motion&&Math.abs(started-motion.time)<200?
+          motion.axis.clone().transformDirection(world):null
+        scanningSince??=started
+        const allowAlva=mode==='alva'||mode==='hybrid'&&started-scanningSince>=5000
+        manager.update(validShape?world:null,cells,allowAlva&&up?()=>{
+          stats.detectorCalls.alva++
+          return alva.findPlane(80)
+        }:null,!!pose&&!validShape,started,mode!=='alva'?()=>{
+          stats.detectorCalls.visual++
+          const at=performance.now()
+          const result=detector.sample(frame,world,started,up)
+          record('visual',detector.reason,{...detector.counts,ms:performance.now()-at})
+          return result
+        }:null,up)
+        if(!manager.last||manager.streak===1){
+          detector.reset()
+          scanningSince=undefined
+        }
         record('tracking',!pose?'上游空位姿':!manager.last?manager.reason:cells<4?'弱纹理':'通过',{cells,step:manager.step,angle:manager.angle,...manager.jump})
-        if(manager.last&&cells>=4){
+        if(manager.last){
           stats.valid=(stats.valid??0)+1
           stats.longestStreak=Math.max(stats.longestStreak??0,manager.streak)
           if(manager.streak>1)stats.continuous=(stats.continuous??0)+1
@@ -301,6 +365,7 @@ async function begin() {
           if(manager.surface&&!manager.anchor)record('preview',manager.reason,manager.quality)
         }
         if(wasReady&&!manager.preview?.ready)epoch++
+        if(manager.surface&&detector.reference)detector.reset()
         if(manager.preview)stats.firstCandidateMs??=now-stats.first
         if(manager.preview?.ready)stats.firstHighlightMs??=now-stats.first
         stats.losses=manager.losses
