@@ -1,4 +1,4 @@
-齐鲁非遗 M06-S6 · 独立网页发行包
+齐鲁非遗 M06-S7 · 独立网页发行包
 AlvaAR © Alan Ross 及贡献者，GPLv3，基于 OV²SLAM 与 ORB-SLAM2。保留上游原件。
 发布文件 ./vendor/alva_ar.js 包含 WASM。许可证 ./source/AlvaAR/LICENSE
 对应完整源码、依赖及构建脚本（固定提交，可免费下载）
@@ -7,6 +7,6 @@ https://github.com/alanross/AlvaAR/archive/7796af500ee92001ac2a9888363ff64d7a3be
 依赖许可证在 ./source/AlvaAR/src/libs/ 下，含 opencv/LICENSE、ceres-solver/LICENSE、Sophus/LICENSE.txt、opengv/License.txt、eigen/COPYING.README 和 COPYING.MPL2 等。另保留 ibow_lcd、obindex2 的许可。
 Three.js 0.132.2 MIT ./source/three-LICENSE.txt
 https://registry.npmjs.org/three/-/three-0.132.2.tgz
-本页集成源码与构建文件在同站 ./source/ 下，见 ./source/files.txt。本发行包内的 M06-S6 网页集成代码按 GNU GPL v3 发布，无担保。该许可声明只涉及本独立演示包。
+本页集成源码与构建文件在同站 ./source/ 下，见 ./source/files.txt。本发行包内的 M06-S7 网页集成代码按 GNU GPL v3 发布，无担保。该许可声明只涉及本独立演示包。
 复现：从 ./source/files.txt 取回集成文件，放到同一目录。将 AlvaAR 子目录置于 vendor/ 下，将 ./vendor/alva_ar.js 放到 vendor/AlvaAR/examples/public/assets/，将 ./NOTICE.txt 保存到 vendor/，使用 Node 26 执行 npm ci 和 npm run build。重新分发时请持续提供对应源码、构建脚本和许可。
 

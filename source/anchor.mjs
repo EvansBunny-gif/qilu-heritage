@@ -157,6 +157,7 @@ export const limits=Object.freeze({
   sampleMs:33,windowMs:700,cosine:.15,range:[.5,100],area:120,inradius:4,timeoutMs:750,
   weakGraceMs:250,recoveryMs:120
 })
+export const hybridDelayMs=1500
 
 export class AnchorManager {
   losses=0
@@ -164,9 +165,11 @@ export class AnchorManager {
 
   clearSurface() {
     this.surface=this.pending=this.preview=this.provisional=null
+    this.visualSurface=this.visualPreview=null
     this.quality={}
     this.message=''
     this.sampleTime=-Infinity
+    this.sampleReason=''
   }
 
   reset() {
@@ -174,6 +177,8 @@ export class AnchorManager {
     this.anchor=this.last=null
     this.streak=this.cells=this.step=this.angle=0
     this.lastTime=null
+    this.scanStart=this.scanOrigin=null
+    this.alvaTime=-Infinity
     this.weakSince=this.recoverSince=null
     this.limited=false
     this.state=S.INITIALIZING
@@ -207,6 +212,9 @@ export class AnchorManager {
     this.cells=cells
     this.last=world.clone()
     this.lastTime=now
+    if(up===null){
+      this.pending=this.provisional=this.visualSurface=this.visualPreview=null
+    }
     const floor=this.surface?.textureBaseline??limits.cells
     const weak=!Number.isFinite(cells)||cells<floor
     if(weak){
@@ -232,6 +240,8 @@ export class AnchorManager {
       return
     }
     if(this.surface)return
+    this.scanStart??=now
+    this.scanOrigin??=eye.clone()
     if(this.streak<3)return
     this.state=S.SCANNING
     const o=this.options
@@ -239,30 +249,39 @@ export class AnchorManager {
     this.sampleTime=now
     this.sampled=true
     this.quality={}
-    this.pending=detectVisual?.()??null
-    if(this.pending){
-      this.quality={source:'visual',inliers:this.pending.inliers}
-      this.sampleReason='通过'
-      return
-    }
-    if(!findPlane||weak){
-      this.reason=this.sampleReason=weak?'全局纹理评分偏低':'等待多帧桌面观测'
-      return
-    }
-    const previous=this.provisional
-    const sample=candidate(findPlane(),eye,this.quality)
-    if(sample&&(up===null||up&&Math.abs(sample.plane.normal.dot(up))<.94)){
+    this.visualSurface=detectVisual?.()??null
+    this.visualPreview=this.visualSurface?null:detectVisual?.preview??null
+    if(this.provisional&&now-this.provisional.time>o.windowMs)this.provisional=null
+    this.pending=null
+    if(!findPlane)return this.sampleResult('等待多帧桌面观测')
+    if(now-this.scanStart<(o.fallbackMs??0))return this.sampleResult('备用检测未到触发时间')
+    if(up===null){
       this.provisional=null
-      this.reason=this.sampleReason=up?'候选面倾角超限':'等待可信重力方向'
-      return
+      return this.sampleResult('等待可信重力方向')
     }
-    if(previous&&now-previous.time>o.windowMs)this.provisional=null
-    if(sample){
-      sample.time=now
-      this.pending=estimate(this.provisional,sample,eye,this.quality,o)
-      this.provisional=sample
+    if(weak)return this.sampleResult('全局纹理评分偏低')
+    if(now-this.alvaTime<(o.alvaSampleMs??0))return this.sampleResult('备用检测限频等待')
+    this.alvaTime=now
+    const sample=candidate(findPlane(),eye,this.quality)
+    if(!sample)return this.sampleResult(this.quality.invalid)
+    if(up&&Math.abs(sample.plane.normal.dot(up))<.94){
+      this.provisional=null
+      return this.sampleResult('候选面倾角超限')
     }
-    this.reason=this.sampleReason=this.pending?'通过':this.quality.invalid??'等待同面观测'
+    if(o.requireParallax&&sample.center.clone().sub(eye).angleTo(sample.center.clone().sub(this.scanOrigin))<.01){
+      this.provisional=null
+      return this.sampleResult('候选面平移视差不足')
+    }
+    sample.time=now
+    sample.source='alva'
+    this.pending=estimate(this.provisional,sample,eye,this.quality,o)
+    if(this.pending)this.pending.source='alva'
+    this.provisional=sample
+    this.sampleResult(this.pending?'通过':'等待同面观测')
+  }
+
+  sampleResult(reason) {
+    this.reason=this.sampleReason=reason
   }
 
   hit(ndc,camera) {
@@ -282,8 +301,15 @@ export class AnchorManager {
   prepare(camera,w=640,h=640) {
     this.preview=null
     if(this.anchor || !this.streak || this.limited)return
-    const surface=this.surface??this.pending??this.provisional
-    if(!surface)return
+    const surfaces=this.surface?[this.surface]:[this.visualSurface,this.pending,this.visualPreview,this.provisional]
+    for(const surface of surfaces){
+      if(!surface)continue
+      this.projectSurface(surface,camera,w,h)
+      if(this.preview)return
+    }
+  }
+
+  projectSurface(surface,camera,w,h) {
     const {center,plane,group}=surface
     const o=this.options
     const orientation=new Quaternion().setFromUnitVectors(new V(0,1,0),plane.normal)
@@ -337,12 +363,13 @@ export class AnchorManager {
       this.state=this.surface?S.DEGRADED:S.CANDIDATE
       return
     }
-    if(!this.surface&&group){
+    if(!this.surface&&group&&surface.confirmed!==false){
       // 视觉路径已独立验证局部特征。全局评分只衡量相对锁面时的下降。
       if(surface.source==='visual')surface.textureBaseline=Math.min(this.cells,limits.cells)
       this.surface=lock(surface,this.lastTime)
+      this.quality.source=surface.source
       this.weakSince=null
-      this.pending=this.provisional=null
+      this.pending=this.provisional=this.visualSurface=this.visualPreview=null
     }
     this.preview={center,orientation,outline,ready:!!this.surface,width:w,height:h}
     this.state=this.surface?S.STABLE:S.CANDIDATE
@@ -369,7 +396,7 @@ export class AnchorManager {
     const matrix=new Matrix4().makeRotationFromQuaternion(orientation).setPosition(point)
     this.anchor=Object.freeze({
       id:'a'+(++serial),modelId:'orange-cube',placedAt:new Date().toISOString(),
-      mode:'地图候选面',quality:Object.freeze({...this.quality}),world:Object.freeze(matrix.toArray())
+      mode:'地图候选面',quality:Object.freeze({...this.quality,source:this.surface.source}),world:Object.freeze(matrix.toArray())
     })
     this.preview=null
     this.message=''

@@ -24,8 +24,8 @@ function images(frame) {
 }
 
 // 中央附近分格找双向梯度，保留木纹交点及桌沿角点。
-function features({w,h,raw,contrast}){
-  const points=[]
+function features({w,h,raw,contrast},survivors=[]){
+  const points=[...survivors]
   for(const data of [raw,contrast]) for(let row=0;row<5;row++) for(let col=0;col<7;col++){
     let best=5,point
     for(let y=Math.ceil(h*(.23+row*.125));y<h*(.23+(row+1)*.125)-2;y+=2)
@@ -42,7 +42,7 @@ function features({w,h,raw,contrast}){
       }
     if(point)points.push(point)
   }
-  return points
+  return points.slice(survivors.length)
 }
 
 function match(from,to,p){
@@ -119,11 +119,22 @@ function ray(p,world,k){
 }
 const eye=world=>new V().setFromMatrixPosition(world)
 
-function triangulate(a,b,first,next,k){
+function rotationDisparity(direction,p,inverse,k){
+  const v=direction.clone().transformDirection(inverse)
+  if(v.z>=0)return Infinity
+  return Math.hypot(k.cx-k.fx*v.x/v.z-p.x*k.step,k.cy+k.fy*v.y/v.z-p.y*k.step)/k.step
+}
+
+function triangulate(a,b,first,next,inverse,k,metrics,counts){
   const u=ray(a,first,k),v=ray(b,next,k),c=u.dot(v),den=1-c*c
-  if(c<=0||den<.0025)return null
+  const disparity=rotationDisparity(u,b,inverse,k)
+  if(Number.isFinite(disparity))metrics('视差像素',disparity*k.step)
+  if(c>0)metrics('夹角度',Math.acos(Math.min(1,c))*180/Math.PI)
+  // 世界射线夹角和去旋转像素差同时成立，才使用这对观测。
+  if(c<=0||den<.000144||!Number.isFinite(disparity)||disparity<2.5)return null
   const base=eye(next).sub(eye(first)), p=base.dot(u),q=base.dot(v)
   const t=(p-c*q)/den,s=(c*p-q)/den
+  counts.angularBaseline++
   return t>.5&&t<100&&s>.5&&s<100?eye(first).addScaledVector(u,t).lerp(eye(next).addScaledVector(v,s),.5):null
 }
 
@@ -176,54 +187,146 @@ function fit(points, camera, up){
   if(plane.distanceToPoint(camera)<=.25)return null
   const support=hull(inliers.map(p=>plane.projectPoint(p,new V())),center,plane.normal)
   if(support.length<3)return null
+  const span=support.reduce((max,p)=>Math.max(max,p.distanceToSquared(center)),0)
+  const area=support.reduce((sum,p,i)=>sum+new V().crossVectors(
+    p.clone().sub(center),support[(i+1)%support.length].clone().sub(center)).dot(plane.normal)/2,0)
+  if(area<span*.12)return null
   return {plane,center,support,group:[],source:'visual',inliers:inliers.length}
 }
 
 export class VisualPlaneDetector {
-  reset(){this.reference=this.previous=this.tracks=null;this.reason='等待多帧观测';this.counts={}}
+  reset(){
+    this.references=[]
+    this.previous=this.preview=null
+    this.reason='等待多帧观测'
+    this.counts={}
+    this.metrics={}
+    this.changes=[]
+  }
   constructor(intrinsics){this.intrinsics=intrinsics;this.reset()}
+
+  metric(name,value){
+    if(!Number.isFinite(value))return
+    const m=this.metrics[name]??={max:0,bins:[0,0,0,0,0,0]}
+    m.max=Math.max(m.max,value)
+    const bin=[.5,1,2,4,8].findIndex(n=>value<n)
+    m.bins[bin<0?5:bin]++
+  }
 
   sample(frame,world,time,up){
     const image=images(frame)
     const k={...this.intrinsics,step:image.step}
-    if(!this.reference||time-this.reference.time>1800||this.tracks.length<observations){
-      this.reference={world:world.clone(),time}
-      this.previous=image
-      this.tracks=features(image).map(p=>[p,p])
-      this.reason=this.tracks.length<observations?'局部特征不足':'等待平移视差'
-      return null
+    this.preview=null
+    this.counts={}
+    this.changes=[]
+    this.reason='等待双视图基线'
+    const inverse=world.clone().invert()
+    const currentEye=eye(world)
+    let confirmed
+    for(const ref of this.references){
+      ref.tracks=ref.tracks.filter(row=>{
+        const next=track(this.previous,image,row[1])
+        if(!next)return false
+        row[1]=next
+        return true
+      })
+      const ageMs=time-ref.time
+      if(ref.tracks.length<observations||ageMs>2400){
+        ref.expired=true
+        this.changes.push({id:ref.id,ageMs,tracks:ref.tracks.length,
+          beforePair:!ref.pair,reason:ageMs>2400?'参考到期':'轨迹不足'})
+        continue
+      }
+      confirmed=this.observe(ref,world,inverse,currentEye,time,k,image,up)
+      if(confirmed)break
     }
-    this.tracks=this.tracks.flatMap(([a,b,c])=>{
-      const next=track(this.previous,image,b)
-      return next?[[a,next,c]]:[]
-    })
+    this.references=this.references.filter(ref=>!ref.expired)
+    const newest=this.references.at(-1)
+    if(!confirmed&&(!newest||this.references.length<2&&time-newest.time>=600)){
+      const survivors=this.references.flatMap(ref=>ref.tracks.map(row=>row[1]))
+      const tracks=features(image,survivors).map(p=>[p,p])
+      if(tracks.length>=observations){
+        const id=(this.serial??0)+1
+        this.serial=id
+        this.references.push({id,world:world.clone(),inverse,time,tracks})
+        this.changes.push({id,ageMs:0,tracks:tracks.length,reason:'新参考'})
+      }else if(!newest)this.reason='局部特征不足'
+    }
     this.previous=image
-    this.counts={tracks:this.tracks.length}
-    const first=this.reference.world
-    if(this.tracks.length<observations){this.reason='前后向匹配不足';return null}
-    if(eye(world).distanceTo(eye(first))<.12){this.reason='平移视差不足';return null}
-    const rows=planarMatches(this.tracks,image.w,image.h)
-    if(rows.length<Math.max(observations,this.tracks.length*.65)){this.reason='单应性内点不足';return null}
-    const firstInverse=first.clone().invert(), nextInverse=world.clone().invert()
-    let pairPoints=0, thirdViews=0
-    const points=rows.flatMap(row=>{
-      const [a,b,c]=row, point=triangulate(a,b,first,world,k)
-      if(!point||error(point,a,firstInverse,k)>1.5||error(point,b,nextInverse,k)>1.5)return []
-      pairPoints++
-      if(!c){row[2]={point,p:b,world:world.clone(),time};return []}
-      if(time-c.time<110||eye(c.world).distanceTo(eye(world))<.08)return []
-      thirdViews++
-      // 直接约束三幅图的像素误差，避免固定地图单位的深度差随场景尺度失真。
-      const thirdInverse=c.world.clone().invert()
-      const refined=point.lerp(c.point,.5)
-      return error(refined,a,firstInverse,k)<=1.8&&error(refined,b,nextInverse,k)<=1.8&&
-        error(refined,c.p,thirdInverse,k)<=1.8?[refined]:[]
-    })
-    this.counts={tracks:this.tracks.length,homography:rows.length,pairPoints,thirdViews,triangulated:points.length}
-    if(points.length<observations){this.reason='三视图深度支持不足';return null}
-    if(!up){this.reason='等待可信重力方向';return null}
-    const result=fit(points,eye(world),up)
-    this.reason=result?'通过':'三维平面分布或水平约束不足'
-    return result
+    return confirmed??null
+  }
+
+  observe(ref,world,inverse,currentEye,time,k,image,up){
+    const counts=this.counts[ref.id]={ageMs:time-ref.time,tracks:ref.tracks.length}
+    const metric=(name,value)=>this.metric(name,value)
+    const report=(reason,value=null)=>{
+      counts.reason=reason
+      if(!this.preview||value)this.reason=reason
+      return value
+    }
+    if(ref.pair){
+      const entries=ref.tracks.filter(row=>row[2])
+      counts.pairSurvivors=entries.length
+      if(entries.length<observations){
+        ref.pair=null
+        for(const row of entries)delete row[2]
+        return report('第三视图轨迹不足')
+      }
+      if(up&&Math.abs(ref.pair.surface.plane.normal.dot(up))>=.94)
+        this.preview={...ref.pair.surface,confirmed:false}
+      if(time-ref.pair.time<110)return report('等待独立第三视图时间')
+      const points=[]
+      counts.thirdBaseline=counts.thirdRejected=0
+      for(const [,b,{point,p}] of entries){
+        const disparity=rotationDisparity(ray(p,ref.pair.world,k),b,inverse,k)
+        if(!Number.isFinite(disparity)||disparity<1.5)continue
+        counts.thirdBaseline++
+        const residual=error(point,b,inverse,k)
+        metric('第三视图重投影像素',residual*k.step)
+        if(residual>1.8){counts.thirdRejected++;continue}
+        points.push(point)
+      }
+      counts.thirdPoints=points.length
+      if(counts.thirdBaseline<observations)return report('等待第三视图视差')
+      if(points.length<Math.max(observations,counts.thirdBaseline*.8)){
+        if(counts.thirdRejected>=observations){
+          ref.pair=null
+          for(const row of entries)delete row[2]
+        }
+        return report('第三视图重投影拒绝')
+      }
+      if(!up)return report('等待可信重力方向')
+      const result=fit(points,currentEye,up)
+      return result?report('通过',result):report('第三视图平面拟合拒绝')
+    }
+    const rows=planarMatches(ref.tracks,image.w,image.h)
+    counts.homography=rows.length
+    if(rows.length<Math.max(observations,ref.tracks.length*.65))return report('单应性内点不足')
+    const pair=[]
+    counts.angularBaseline=counts.triangulated=counts.pairRejected=0
+    for(const row of rows){
+      const [a,b]=row
+      const point=triangulate(a,b,ref.world,world,inverse,k,metric,counts)
+      if(!point)continue
+      counts.triangulated++
+      const residual=Math.max(error(point,a,ref.inverse,k),error(point,b,inverse,k))
+      metric('双视图重投影像素',residual*k.step)
+      if(residual>1.5){counts.pairRejected++;continue}
+      pair.push({row,point,p:b})
+    }
+    counts.pairPoints=pair.length
+    if(counts.angularBaseline<observations)return report('等待双视图视差')
+    if(counts.triangulated<observations)return report('双视图正深度支持不足')
+    if(pair.length<observations)return report('双视图重投影支持不足')
+    if(!up)return report('等待可信重力方向')
+    const surface=fit(pair.map(v=>v.point),currentEye,up)
+    if(!surface)return report('双视图平面拟合拒绝')
+    for(const {row,point,p} of pair){
+      if(Math.abs(surface.plane.distanceToPoint(point))<.09)row[2]={point,p}
+    }
+    ref.pair={world:world.clone(),time,surface}
+    this.preview={...surface,confirmed:false}
+    counts.reason=this.reason='双视图通过，等待独立第三视图'
+    return null
   }
 }
