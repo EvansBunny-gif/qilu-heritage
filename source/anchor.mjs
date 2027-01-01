@@ -43,8 +43,6 @@ export function candidate(p, eye,q) {
 
 const scan='请缓慢移动手机，继续扫描桌面'
 const degrees=180/Math.PI
-const mean=values=>values.reduce((a,v)=>a.add(v),new V()).divideScalar(values.length)
-const rms=values=>Math.sqrt(values.reduce((a,v)=>a+v*v,0)/values.length)
 
 function rigid(world) {
   if(!world || !world.elements.every(Number.isFinite) || Math.abs(world.determinant()-1)>.02) return false
@@ -63,67 +61,21 @@ function inside(p,outline) {
   return sides.every(v=>v>=0) || sides.every(v=>v<=0)
 }
 
-function median(values) {
-  const sorted=[...values].sort((a,b)=>a-b)
-  return (sorted[Math.floor((sorted.length-1)/2)]+sorted[Math.floor(sorted.length/2)])/2
-}
-
-// 根据法向、局部偏移与观察射线比较，不以桌面内的切向移动判定换面。
-function matches(a,b,eye,options) {
-  const n=a.plane.normal
-  const sign=Math.sign(n.dot(b.plane.normal))
-  const angle=Math.acos(Math.min(1,Math.abs(n.dot(b.plane.normal))))*degrees
-  if(angle>options.pairDegrees)return false
-  const mid=a.center.clone().lerp(b.center,.5)
-  if(Math.abs(a.plane.distanceToPoint(mid)-sign*b.plane.distanceToPoint(mid))>.1)return false
-  const ray=new Ray(eye,mid.sub(eye).normalize())
+// 只在扫描时比较最近两次有效观测。中间空帧不投票，异面会替换上一份观测。
+function estimate(a,b,eye,q,o) {
+  if(!a || a.center.distanceTo(b.center)>2.2)return null
+  const center=a.center.clone().lerp(b.center,.5)
+  const n=a.plane.normal.clone()
+  if(n.dot(b.plane.normal)<0)n.negate()
+  q.angle=n.angleTo(b.plane.normal)*degrees
+  const ray=new Ray(eye,center.clone().sub(eye).normalize())
   const da=ray.distanceToPlane(a.plane),db=ray.distanceToPlane(b.plane)
-  return da!==null&&db!==null&&Math.abs(da-db)<=options.pairHit
-}
-
-function estimate(window,latest,eye,q,options,previous) {
-  const valid=window.map(v=>v.sample).filter(Boolean)
-  q.valid=valid.length
-  if(!latest)return q.invalid
-  const supportsLatest=v=>v.center.distanceTo(latest.center)<=2.2&&matches(latest,v,eye,options)
-  const local=valid.filter(supportsLatest)
-  // 要求每对一致，防止中间样本将两个不同平面串联。
-  const group=[latest]
-  for(const v of local.toReversed()){
-    if(v!==latest&&group.every(other=>matches(other,v,eye,options)))group.push(v)
-  }
-  q.count=group.length
-  q.ratio=group.length/window.length
-  // 两组轮流出现时，不把仅领先一票的候选面开放给用户点击。
-  const others=valid.filter(v=>!group.includes(v))
-  if(others.length>=group.length-1&&others.some((a,i)=>others.slice(i+1).some(b=>matches(a,b,eye,options))))
-    return '存在竞争平面'
-  const confirmed=group.length>=options.support&&q.ratio>=options.support/options.window
-  const maintaining=previous&&group.length>=2&&matches(previous,latest,eye,options)
-  if(!confirmed&&maintaining){
-    // 保持已确认平面需要当前同面支持。旧样本仅补足统计，不替代最新观测。
-    for(const v of previous.group){
-      if(group.length>=options.support)break
-      if(!group.includes(v)&&latest.time-v.time<=options.holdMs&&supportsLatest(v)&&group.every(other=>matches(other,v,eye,options)))
-        group.push(v)
-    }
-  }
-  if(!confirmed&&(!maintaining||group.length<options.support))return '一致样本不足'
-  q.used=group.length
-  const ref=new V(...['x','y','z'].map(k=>median(group.map(v=>v.center[k]))))
-  const supportPlanes=group.map(v=>{
-    const plane=v.plane.clone()
-    return plane.normal.dot(latest.plane.normal)<0?plane.negate():plane
-  })
-  const normal=mean(supportPlanes.map(p=>p.normal)).normalize()
-  const shift=median(group.map(v=>v.plane.distanceToPoint(ref)/normal.dot(v.plane.normal)))
-  const center=ref.addScaledVector(normal,-shift)
+  if(da===null||db===null)return null
+  q.offset=Math.abs(da-db)
+  if(q.angle>o.pairDegrees || q.offset>.16)return null
+  const normal=n.add(b.plane.normal).normalize()
   const plane=new Plane().setFromNormalAndCoplanarPoint(normal,center)
-  q.angle=rms(supportPlanes.map(p=>normal.angleTo(p.normal)*degrees))
-  q.offset=rms(group.map(v=>v.plane.distanceToPoint(center)))
-  if(q.angle>3)return '角度离散'
-  if(q.offset>.05)return '偏移离散'
-  return {plane,center,group,supportPlanes}
+  return {plane,center,group:[a,b]}
 }
 
 // 在同一世界平面内用线性约束逐边裁剪凸多边形。
@@ -150,35 +102,6 @@ function clipIncidence(points,plane,eye,cosine) {
     points=clip(points,x=>edge.dot(eye.clone().sub(x)))
   }
   return points
-}
-
-// 正向分母固定符号时，线性分式在凸多边形内的极值位于顶点。
-// 用各观测的最大交点偏差合成 RMS 上界，再保留安全的局部区域。
-function clipJitter(points,eye,planes,limit) {
-  if(!points.length||!planes.length)return points
-  function bound(poly){
-    const length=Math.max(...poly.map(p=>p.distanceTo(eye)))
-    return length*rms(planes.map(p=>{
-      const distance=p.distanceToPoint(eye)
-      return Math.max(...poly.map(x=>{
-        const residual=p.distanceToPoint(x)
-        return Math.abs(residual)/(distance-residual)
-      }))
-    }))
-  }
-  if(bound(points)<=limit)return points
-  const middle=mean(points)
-  const centers=[middle,...points.map(p=>middle.clone().lerp(p,.65))]
-  const center=centers.reduce((a,b)=>bound([a])<=bound([b])?a:b)
-  if(bound([center])>=limit)return []
-  let low=0,high=1,result=[]
-  for(let i=0;i<7;i++){
-    const radius=(low+high)/2
-    const subset=points.map(p=>center.clone().lerp(p,radius))
-    if(bound(subset)<=limit){low=radius;result=subset}
-    else high=radius
-  }
-  return result
 }
 
 // 在齐次裁剪空间逐边裁去视锥外的部分，最后再作透视除法。
@@ -210,25 +133,26 @@ export function boundary(p,outline,w,h){
   return inside(p,outline)?d:-d
 }
 
-function smooth(previous,current,alpha) {
-  if(!previous)return current
-  const n=previous.plane.normal.clone()
-  if(n.dot(current.plane.normal)<0)n.negate()
-  const normal=n.lerp(current.plane.normal,alpha).normalize()
-  const center=previous.center.clone().lerp(current.center,alpha)
-  return {...current,center,plane:new Plane().setFromNormalAndCoplanarPoint(normal,center)}
+function lock(surface,time) {
+  for(const v of [surface,...surface.group]){
+    Object.freeze(v.center)
+    Object.freeze(v.plane.normal)
+    Object.freeze(v.plane)
+    if(v!==surface)Object.freeze(v)
+  }
+  Object.freeze(surface.group)
+  return Object.freeze({...surface,id:++planeSerial,lockedAt:time})
 }
 
-let serial=0
+let serial=0,planeSerial=0
 export const States=Object.freeze({
   INITIALIZING:'初始化',SCANNING:'扫描中',CANDIDATE:'发现候选面',STABLE:'可放置',
-  DEGRADED:'重新确认',ANCHORED:'已锚定',LOST:'跟踪丢失'
+  DEGRADED:'暂不可放置',ANCHORED:'已锚定',LOST:'跟踪丢失'
 })
 const S=States
 export const limits=Object.freeze({
-  cells:4,step:1,rotation:.35,window:5,support:3,pairDegrees:8,pairHit:.15,
-  poseFrames:8,sampleMs:33,windowMs:700,holdMs:250,freshMs:180,
-  cosine:.2,range:[.5,100],jitter:.08,area:220,inradius:7,timeoutMs:750
+  cells:4,step:1,rotation:.35,pairDegrees:12,
+  sampleMs:33,windowMs:700,cosine:.15,range:[.5,100],area:120,inradius:4,timeoutMs:750
 })
 
 export class AnchorManager {
@@ -236,12 +160,10 @@ export class AnchorManager {
   constructor(options={}) { this.options={...limits,...options}; this.reset() }
 
   clearSurface() {
-    this.surface=this.filtered=this.preview=this.provisional=null
-    this.window=[]
+    this.surface=this.pending=this.preview=this.provisional=null
     this.quality={}
     this.message=''
-    this.sampleTime=this.supportTime=-Infinity
-    this.supported=false
+    this.sampleTime=-Infinity
   }
 
   reset() {
@@ -272,7 +194,7 @@ export class AnchorManager {
     if(this.last) {
       this.step=eye.distanceTo(position(this.last))
       this.angle=rotation(world).angleTo(rotation(this.last))
-      if(this.step>1 || this.angle>.35){
+      if(this.step>limits.step || this.angle>limits.rotation){
         this.jump={step:this.step,angle:this.angle}
         return this.lose('位姿突跳')
       }
@@ -280,10 +202,8 @@ export class AnchorManager {
     this.cells=cells
     this.last=world.clone()
     this.lastTime=now
-    if(!Number.isFinite(cells) || cells<4) {
-      const quality=this.quality
-      this.clearSurface()
-      if(this.anchor) this.quality=quality
+    if(!Number.isFinite(cells) || cells<limits.cells) {
+      this.pending=this.provisional=null
       this.streak=0
       this.state=S.DEGRADED
       this.reason='纹理不足'
@@ -299,93 +219,68 @@ export class AnchorManager {
       }
       return
     }
-    if(this.streak<3&&this.state===S.LOST)return
-    this.state=this.streak<3?S.INITIALIZING:S.SCANNING
+    if(this.surface)return
+    if(this.streak<3)return
+    this.state=S.SCANNING
     const o=this.options
-    if(now-this.supportTime>o.holdMs)this.surface=this.filtered=null
-    if(now-this.sampleTime>o.freshMs)this.provisional=null
-    if(this.streak<3 || now-this.sampleTime<o.sampleMs)return
+    if(now-this.sampleTime<o.sampleMs)return
     this.sampleTime=now
     this.sampled=true
     this.quality={}
+    const previous=this.provisional
     const sample=candidate(findPlane?.(),eye,this.quality)
-    if(sample)sample.time=now
-    this.provisional=sample
-    this.window=this.window.filter(v=>now-v.time<=o.windowMs).slice(1-o.window)
-    this.window.push({time:now,sample})
-    this.quality.total=this.window.length
-    const result=estimate(this.window,sample,eye,this.quality,o,this.surface)
-    this.supported=typeof result!=='string'
-    if(!this.supported){
-      this.reason=this.sampleReason=result
-      return
+    this.pending=null
+    if(previous&&now-previous.time>o.windowMs)this.provisional=null
+    if(sample){
+      sample.time=now
+      this.pending=estimate(this.provisional,sample,eye,this.quality,o)
+      this.provisional=sample
     }
-    const previous=this.surface&&matches(this.surface,result,eye,o)?this.surface:null
-    const alpha=1-Math.exp(-(now-this.supportTime)/85)
-    this.surface=smooth(previous,result,alpha)
-    this.filtered=this.surface.center
-    this.supportTime=now
-    this.sampleReason='通过'
+    this.reason=this.sampleReason=this.pending?'通过':this.quality.invalid??'等待同面观测'
   }
 
   hit(ndc,camera) {
-    const reject=(reason,value)=>{
-      if(value!==undefined)this.quality.rejected=value
-      return {reason}
-    }
-    if(!ndc || !(Math.abs(ndc.x)<=1 && Math.abs(ndc.y)<=1)) return reject('画面外')
-    const {plane,center,group,supportPlanes}=this.surface
+    if(!ndc || !(Math.abs(ndc.x)<=1 && Math.abs(ndc.y)<=1))return {reason:'画面外'}
+    const {plane,group}=this.surface
     const eye=position(this.last)
     const ray=new Ray(eye,new V(ndc.x,ndc.y,.5).unproject(camera).sub(eye).normalize())
-    const distances=[]
-    for(const p of [plane,...supportPlanes]) {
-      const cosine=-ray.direction.dot(p.normal)
-      if(cosine<.2)return reject(cosine<=0?'反向':'掠射',cosine)
-      if(p.distanceToPoint(eye)<=.25)return reject('面距不足',p.distanceToPoint(eye))
-      const t=ray.distanceToPlane(p)
-      if(!(t>=.5 && t<=100)) return reject('距离异常',t)
-      distances.push(t)
-    }
-    const point=ray.at(distances[0],new V())
-    if(point.distanceTo(center)>.85) return reject('远离候选中心')
-    const jitter=rms(distances.slice(1).map(t=>t-distances[0]))
-    if(jitter>.08) return {...reject('交点波动过大',jitter),jitter}
-    // 底面外接圆须落在最近观测及至少四个局部支持圆内。
-    const supported=v=>point.distanceTo(v.center)+size/Math.sqrt(2)<=1.6
-    if(!supported(group[0])||group.filter(supported).length<3)return reject('底面支持不足')
-    return {point,jitter}
+    const {cosine,range}=this.options
+    const t=ray.distanceToPlane(plane)
+    if(-ray.direction.dot(plane.normal)<cosine || !(t>=range[0]&&t<=range[1]))return {reason:'视角或距离不足'}
+    const point=ray.at(t,new V())
+    if(group.some(v=>point.distanceTo(v.center)+size/Math.sqrt(2)>1.6))
+      return {reason:'底面支持不足'}
+    return {point}
   }
 
   prepare(camera,w=640,h=640) {
     this.preview=null
-    if(this.anchor || this.streak<3)return
-    const surface=this.surface??this.provisional
+    if(this.anchor || !this.streak)return
+    const surface=this.surface??this.pending??this.provisional
     if(!surface)return
-    const {center,plane,group,supportPlanes=[]}=surface
+    const {center,plane,group}=surface
     const o=this.options
-    const ready=group&&this.supported&&this.lastTime-this.supportTime<=o.freshMs
-    const state=group&&!ready?S.DEGRADED:ready&&this.streak>=o.poseFrames?S.STABLE:S.CANDIDATE
     const orientation=new Quaternion().setFromUnitVectors(new V(0,1,0),plane.normal)
+    const radius=group?1.6-size/Math.sqrt(2):.65
     const ring=Array.from({length:24},(_,i)=>{
       const a=i*Math.PI/12
-      return new V(.65*Math.cos(a),0,.65*Math.sin(a)).applyQuaternion(orientation).add(center)
+      return new V(radius*Math.cos(a),0,radius*Math.sin(a)).applyQuaternion(orientation).add(center)
     })
     const eye=position(this.last)
     const length=Math.max(...ring.map(p=>p.distanceTo(eye)))
     const axis=center.clone().sub(eye).normalize()
     let points=ring
-    for(const p of [plane,...supportPlanes]){
-      const distance=p.distanceToPoint(eye)
-      const forward=x=>distance-p.distanceToPoint(x)
-      if(distance<=.25){points=[];break}
-      const cosine=Math.max(o.cosine,distance/o.range[1])
-      if(points.some(x=>forward(x)<length*cosine))points=clipIncidence(points,p,eye,cosine)
-      points=clip(points,x=>distance*axis.dot(x.clone().sub(eye))-o.range[0]*forward(x))
+    const distance=plane.distanceToPoint(eye)
+    const cosine=Math.max(o.cosine,distance/o.range[1])
+    if(distance<=.25)points=[]
+    else {
+      if(points.some(x=>distance-plane.distanceToPoint(x)<length*cosine))
+        points=clipIncidence(points,plane,eye,cosine)
+      points=clip(points,x=>axis.dot(x.clone().sub(eye))-o.range[0])
     }
     const viewPassed=points.length>0
     if(group){
-      const nearest=group.slice(1).sort((a,b)=>a.center.distanceToSquared(center)-b.center.distanceToSquared(center))
-      for(const v of [group[0],...nearest.slice(0,2)]){
+      for(const v of group){
         const extent=1.6-size/Math.sqrt(2)
         const support=plane.projectPoint(v.center,new V())
         const radius=Math.sqrt(Math.max(0,extent**2-plane.distanceToPoint(v.center)**2))
@@ -396,8 +291,6 @@ export class AnchorManager {
         }
       }
     }
-    const supportPassed=points.length>0
-    points=clipJitter(points,eye,supportPlanes,o.jitter)
     const outline=visiblePolygon(points,camera)
     const middle={x:0,y:0}
     for(const p of outline){middle.x+=p.x/outline.length;middle.y+=p.y/outline.length}
@@ -407,14 +300,17 @@ export class AnchorManager {
     },0))*w*h/8
     this.quality.area=area
     this.quality.inradius=boundary(middle,outline,w,h)
-    if(!(area>=o.area&&this.quality.inradius>=o.inradius)){
-      this.reason=!viewPassed?'视角或距离不足':!supportPassed?'底面支持不足':
-        !points.length?'交点波动过大':!outline.length?'候选面不可见':'可点面积不足'
-      this.state=state===S.STABLE?S.CANDIDATE:state
+    if(!(area>=(this.surface?40:o.area)&&this.quality.inradius>=(this.surface?2:o.inradius))){
+      this.reason=!viewPassed?'视角或距离不足':!points.length?'底面支持不足':!outline.length?'候选面不可见':'可点面积不足'
+      this.state=this.surface?S.DEGRADED:S.CANDIDATE
       return
     }
-    this.preview={center,orientation,outline,ready:state===S.STABLE,width:w,height:h}
-    this.state=state
+    if(!this.surface&&group){
+      this.surface=lock(surface,this.lastTime)
+      this.pending=this.provisional=null
+    }
+    this.preview={center,orientation,outline,ready:!!this.surface,width:w,height:h}
+    this.state=this.surface?S.STABLE:S.CANDIDATE
     if(this.preview.ready){
       if(this.message===scan)this.message=''
       this.reason='通过'
@@ -424,18 +320,17 @@ export class AnchorManager {
   place(ndc,camera,now=this.lastTime) {
     if(this.anchor) return
     if(now-this.lastTime>limits.timeoutMs)return this.lose('采样超时')
-    if(!this.preview?.ready || now-this.supportTime>this.options.freshMs) {
-      this.message=scan
+    if(!this.preview?.ready) {
+      this.message=this.surface?'':scan
       return
     }
     const {outline,orientation}=this.preview
-    const {point,jitter,reason}=this.hit(ndc,camera)
+    const {point,reason}=this.hit(ndc,camera)
     if(reason || !inside(ndc,outline)) {
       this.reason=reason || '高亮范围外'
       this.message='请点击高亮区域'
       return
     }
-    this.quality.jitter=jitter
     const matrix=new Matrix4().makeRotationFromQuaternion(orientation).setPosition(point)
     this.anchor=Object.freeze({
       id:'a'+(++serial),modelId:'orange-cube',placedAt:new Date().toISOString(),

@@ -5,14 +5,14 @@ import {AnchorManager, screenPoint, size, texture, boundary, limits, States} fro
 
 const $ = selector => document.querySelector(selector)
 const video = $('video'), start = $('#start'), stop = $('#stop'), stage = $('section')
-const version='M06-S4'
+const version='M06-S5'
 $('#version').textContent=version+' · '+import.meta.url.split('/').pop()
 const hints={
   [States.INITIALIZING]:'正在建立空间地图，请缓慢移动手机。',
   [States.SCANNING]:'请对准有纹理的桌面，缓慢左右移动手机。',
-  [States.CANDIDATE]:'已发现候选面，请保持平稳。',
-  [States.STABLE]:'请点击绿色区域放置展品。',
-  [States.DEGRADED]:'正在重新确认平面。',
+  [States.CANDIDATE]:'正在比对桌面，请缓慢移动手机。',
+  [States.STABLE]:'已锁定，点击绿色区域放置。桌面移动后请重新扫描。',
+  [States.DEGRADED]:'请看回原区域，或重新扫描。',
   [States.ANCHORED]:'展品已放置，可移动手机从不同角度观察。',
   [States.LOST]:'空间跟踪已中断，请重新扫描。'
 }
@@ -54,7 +54,6 @@ function end(message = '摄像头已停止。再次启动将建立新坐标系�
     s.monitor?.stop()
     if(stats)stats.exit=message
     clearTimeout(s.timeout)
-    clearTimeout(s.previewTimer)
     s.stream?.getTracks().forEach(t => { t.onended = null; t.stop() })
     video.onresize=null
     video.pause()
@@ -214,6 +213,7 @@ async function begin() {
         ctx.stroke()
         ctx.restore()
       }
+      $('#reset').textContent=anchor?'重置并重新放置':'重新扫描平面'
       const hint=message||hints[state]
       status(state,hint+(preview||cube.visible?' 候选面，水平未确认。显示范围为估计值。':''))
       if(stats.media.fallback)$('#hint').textContent+=' · '+stats.media.fallback+'，已回退采样'
@@ -222,9 +222,8 @@ async function begin() {
         const fmt = values => values.map(x=>x.toFixed(3)).join(' ')
         const main=Object.entries(stats.window?.counts??{}).filter(([key])=>key!=='通过').sort((a,b)=>b[1]-a[1])[0]
         debug.textContent = s.vw+'×'+s.vh+' '+stats.media.mode+' 呈现 '+(stats.media.presentedFrames??'-')+' 计数 '+(stats.media.count??'-')+'\n帧 '+stats.frames+' · 主要拒绝 '+(main?.join(' × ')??'无')+'\n连续 '+streak+' 帧 · 纹理 '+cells+'/12 · '+manager.reason+
-          '\n有效 '+(q.valid??0)+'/'+(q.total??0)+' · 一致样本 '+(q.count??0)+'/'+(q.total??0)+' ('+Math.round(100*(q.ratio??0))+'%)'+
+          '\n平面 '+(manager.surface?'#'+manager.surface.id+' 已锁定 '+Math.round(manager.lastTime-manager.surface.lockedAt)+' ms':'扫描中')+
           ' 角度 '+(q.angle?.toFixed(2)??'-')+'° 偏移 '+(q.offset?.toFixed(3)??'-')+
-          '\n交点波动 '+(q.jitter?.toFixed(3)??'-')+
           '\n帧间位移 '+step.toFixed(3)+' · 转角 '+(angle*180/Math.PI).toFixed(1)+'°'+
           (manager.last?'\n相机中心 '+fmt(manager.last.elements.slice(12,15)):'')+
           (anchor?'\n'+anchor.id+' '+anchor.modelId+' '+anchor.mode+' '+anchor.placedAt+'\nT_wa 列主序 '+fmt(anchor.world):'')
@@ -299,21 +298,11 @@ async function begin() {
           camera.updateMatrixWorld()
           const {width,height}=viewport()
           manager.prepare(camera,width,height)
-          if(manager.surface&&manager.streak>=limits.poseFrames)record('preview',manager.reason,manager.quality)
+          if(manager.surface&&!manager.anchor)record('preview',manager.reason,manager.quality)
         }
         if(wasReady&&!manager.preview?.ready)epoch++
         if(manager.preview)stats.firstCandidateMs??=now-stats.first
         if(manager.preview?.ready)stats.firstHighlightMs??=now-stats.first
-        clearTimeout(s.previewTimer)
-        if(manager.preview){
-          const expiry=manager.preview.ready?manager.supportTime+limits.freshMs:started+limits.freshMs
-          s.previewTimer=setTimeout(()=>{
-            manager.preview=null
-            if(manager.state===States.STABLE)manager.state=States.DEGRADED
-            epoch++
-            draw()
-          },Math.max(0,expiry-performance.now()))
-        }
         stats.losses=manager.losses
         draw()
         stats.lastProcessingMs=performance.now()-started
