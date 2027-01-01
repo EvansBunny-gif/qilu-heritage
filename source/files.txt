@@ -1,6 +1,5 @@
 AlvaAR
-anchor.mjs
-frames.mjs
+ar
 index.html
 lab.js
 package-lab.mjs
@@ -8,10 +7,15 @@ package-lock.json
 package.json
 pose.mjs
 three-LICENSE.txt
-visual-plane.mjs
 AlvaAR/LICENSE
 AlvaAR/README.md
 AlvaAR/src
+ar/camera.mjs
+ar/engine.mjs
+ar/geometry.mjs
+ar/landmarks.mjs
+ar/render.mjs
+ar/session.mjs
 AlvaAR/src/libs
 AlvaAR/src/slam
 AlvaAR/src/system.js
