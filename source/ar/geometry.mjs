@@ -1,4 +1,4 @@
-import { Matrix4, Plane, Quaternion, Vector3 } from 'three'
+import { Matrix4, Plane, Quaternion, Ray, Vector3 } from 'three'
 
 export const eye = world => new Vector3().setFromMatrixPosition(world)
 
@@ -14,7 +14,6 @@ export function observation(world, intrinsics) {
   const { fx, fy, cx, cy } = intrinsics
   return {
     eye: eye(world),
-    local: point => point.clone().applyMatrix4(inverse),
     ray: ({ x, y }) => new Vector3((x - cx) / fx, (cy - y) / fy, -1).transformDirection(world),
     project(point) {
       const { x, y, z } = point.clone().applyMatrix4(inverse)
@@ -52,11 +51,12 @@ export function virtualGround(origin, up) {
   }
 }
 
-export function groundHit(surface, view, pixel) {
-  const direction = view.ray(pixel)
-  const slope = surface.plane.normal.dot(direction)
-  if (slope >= -.12) return null
-  const distance = -surface.plane.distanceToPoint(view.eye) / slope
-  return distance >= .18 && distance <= 7 ? view.eye.clone().addScaledVector(direction, distance) : null
+export function groundIntersection(surface, view, pixel) {
+  const ray = new Ray(view.eye, view.ray(pixel))
+  if (surface.plane.normal.dot(ray.direction) >= -.12) return null
+  const point = ray.intersectPlane(surface.plane, new Vector3())
+  if (!point) return null
+  const distance = point.distanceTo(view.eye)
+  return distance >= .18 && distance <= 7 ? { point, distance, object: surface } : null
 }
 

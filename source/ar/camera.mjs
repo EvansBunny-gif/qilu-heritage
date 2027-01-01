@@ -13,7 +13,7 @@ export async function openCamera(video, signal, ended) {
       video.pause()
       video.srcObject = null
     }
-    if (stream && owner === lease) owner = null
+    if (owner === lease) owner = null
   }
   signal.addEventListener('abort', close, { once: true })
   try {
@@ -72,7 +72,7 @@ export function videoFrames(video, track, signal, accept, interrupt, note) {
     const frame = metadata?.presentedFrames, time = metadata?.mediaTime
     if (!Number.isFinite(frame) && !Number.isFinite(time)) switchMode('视频回调缺少帧标识')
     else {
-      if ((!Number.isFinite(frame) || frame > presented) && (!Number.isFinite(time) || time > media)) {
+      if (Number.isFinite(frame) ? frame > presented : time > media) {
         if (Number.isFinite(frame)) presented = frame
         if (Number.isFinite(time)) media = time
         decoded = frameCount(video)
@@ -117,9 +117,16 @@ export function videoFrames(video, track, signal, accept, interrupt, note) {
 }
 
 export function gravity(signal, note) {
-  let reading
+  let reading, orientation
   const permission = window.DeviceMotionEvent?.requestPermission?.()
   permission?.then(note, () => note('error'))
+  // iOS 与其他浏览器的加速度符号可能不同。使用设备俯仰和侧倾来校对竖直方向。
+  window.addEventListener('deviceorientation', event => {
+    if (![event.beta, event.gamma].every(Number.isFinite)) return
+    const beta = event.beta * Math.PI / 180, gamma = event.gamma * Math.PI / 180
+    orientation = { time: performance.now(), up: [-Math.sin(gamma) * Math.cos(beta),
+      Math.sin(beta), Math.cos(gamma) * Math.cos(beta)] }
+  }, { signal })
   window.addEventListener('devicemotion', event => {
     const a = event.accelerationIncludingGravity, b = event.acceleration
     if (!a || ![a.x, a.y, a.z].every(Number.isFinite)) return
@@ -127,6 +134,11 @@ export function gravity(signal, note) {
     if (linear && Math.hypot(b.x, b.y, b.z) > 2.4) return
     const vector = [a.x - (linear ? b.x : 0), a.y - (linear ? b.y : 0), a.z - (linear ? b.z : 0)]
     if (Math.abs(Math.hypot(...vector) - 9.81) > 1.6) return
+    if (orientation && performance.now() - orientation.time < 250) {
+      const dot = vector.reduce((sum, value, i) => sum + value * orientation.up[i], 0)
+      if (Math.abs(dot) < .94 * Math.hypot(...vector)) return
+      if (dot < 0) for (let i = 0; i < 3; i++) vector[i] *= -1
+    }
     const angle = (screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI / 180
     const [x, y, z] = vector
     reading = { vector: [x * Math.cos(angle) - y * Math.sin(angle), x * Math.sin(angle) + y * Math.cos(angle), z],

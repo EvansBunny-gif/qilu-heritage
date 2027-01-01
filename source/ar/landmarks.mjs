@@ -105,6 +105,7 @@ export class LandmarkMap {
 
   reset() {
     this.breakTrack()
+    this.reference = null
     this.views = []
     this.savedAt = -Infinity
   }
@@ -147,32 +148,48 @@ export class LandmarkMap {
       }
     }
     this.previous = { image, view }
+    // 缺少三角化基线时，保存最近可信画面的稀疏方向参考，供原视角恢复。
+    const bearings = this.tracks.flatMap(({ pixel }) => {
+      const template = patch(image, pixel.x, pixel.y)
+      return template ? [{ direction: view.ray(pixel), template }] : []
+    })
+    if (bearings.length >= 12) this.reference = { eye: view.eye, bearings }
     if (rows.length >= 8 && time - this.savedAt >= 550) {
       this.views.push(rows.slice(0, 28))
       // Preserve the original view as well as recent ones for a look back.
       if (this.views.length > 4) this.views.splice(1, 1)
       this.savedAt = time
     }
-    return { tracks: this.tracks.length, points: rows.length, witnessViews: this.views.length }
+    return { tracks: this.tracks.length, points: rows.length, witnessViews: this.views.length,
+      bearings: this.reference?.bearings.length ?? 0 }
   }
 
   verify(image, world) {
     const view = observation(world, imageCalibration(this.k, image))
     let best = { passed: false, visible: 0, matched: 0, spread: false }
-    for (const witnesses of this.views) {
+    const groups = this.views.map(points => ({ points, method: '三视图重投影' }))
+    if (!groups.length && this.reference && view.eye.distanceTo(this.reference.eye) < .012) {
+      // 仅在光心几乎重合时，原相机射线可直接按新旋转重投影，不能用它验证大幅平移。
+      groups.push({ method: '原视角方向重投影', points: this.reference.bearings.map(({ direction, template }) =>
+        ({ point: view.eye.clone().add(direction), template })) })
+    }
+    for (const { points, method } of groups) {
+      const nearView = method === '原视角方向重投影'
       const matches = []
       let visible = 0
-      for (const { point, template } of witnesses) {
+      for (const { point, template } of points) {
         const p = view.project(point)
         if (!p || p.x < 8 || p.y < 8 || p.x >= image.width - 8 || p.y >= image.height - 8) continue
         visible++
         const found = match(template, image, p, 5)
-        if (found?.score >= .84 && Math.hypot(found.x - p.x, found.y - p.y) <= 2.5) matches.push(found)
+        if (found?.score >= (nearView ? .9 : .84) &&
+            Math.hypot(found.x - p.x, found.y - p.y) <= (nearView ? 1.6 : 2.5)) matches.push(found)
       }
       const spread = matches.some(a => matches.some(b => Math.abs(a.x - b.x) >= image.width * .1 &&
         Math.abs(a.y - b.y) >= image.height * .08))
-      if (spread && matches.length >= Math.max(5, Math.ceil(visible * .6))) {
-        return { passed: true, visible, matched: matches.length, spread }
+      const required = nearView ? Math.max(10, Math.ceil(visible * .75)) : Math.max(5, Math.ceil(visible * .6))
+      if (spread && matches.length >= required) {
+        return { passed: true, visible, matched: matches.length, spread, method }
       }
       if (matches.length > best.matched || (!best.matched && visible > best.visible)) {
         best = { passed: false, visible, matched: matches.length, spread }

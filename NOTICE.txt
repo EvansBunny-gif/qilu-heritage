@@ -13,3 +13,4 @@ https://registry.npmjs.org/three/-/three-0.132.2.tgz
 
 设计参考：Copyright 2022 8th Wall, Inc. A-Frame: Tap to Place Ground（MIT）。本包使用 Three.js 等价实现。
 https://github.com/8thwall/aframe-world-effects-example/tree/582b28a94182f0243346f1c22df4b49091dbf2ad
+虚拟地面点击组件改编自 src/tap-place.js，许可见 source/ar/8thwall-LICENSE.txt。

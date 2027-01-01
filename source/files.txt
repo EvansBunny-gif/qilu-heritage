@@ -10,12 +10,14 @@ three-LICENSE.txt
 AlvaAR/LICENSE
 AlvaAR/README.md
 AlvaAR/src
+ar/8thwall-LICENSE.txt
 ar/camera.mjs
 ar/engine.mjs
 ar/geometry.mjs
 ar/landmarks.mjs
 ar/render.mjs
 ar/session.mjs
+ar/tap-place.mjs
 AlvaAR/src/libs
 AlvaAR/src/slam
 AlvaAR/src/system.js

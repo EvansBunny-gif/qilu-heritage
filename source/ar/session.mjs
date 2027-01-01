@@ -11,14 +11,17 @@ function rigid(matrix) {
     x.cross(y).dot(z) > .93
 }
 
-function plausible(previous, world, time, scale, velocity) {
+function plausible(previous, world, time, velocity) {
   if (!previous) return true
   const seconds = Math.max(.012, Math.min(.35, (time - previous.time) / 1000))
   const angle = new Quaternion().setFromRotationMatrix(previous.world)
     .angleTo(new Quaternion().setFromRotationMatrix(world))
   const delta = eye(world).sub(eye(previous.world))
-  if (velocity) delta.addScaledVector(velocity, -seconds)
-  return angle < .08 + 4 * seconds && delta.length() < scale * (.025 + 1.7 * seconds)
+  // AlvaAR 的初始化平移基线约为一个地图单位，虚拟地面高度只控制显示比例。
+  // 用实际位移与短期预测的较小残差容纳急停，限制预测的外推距离。
+  const predicted = velocity?.clone().multiplyScalar(seconds).clampLength(0, .35)
+  const residual = predicted ? Math.min(delta.length(), delta.clone().sub(predicted).length()) : delta.length()
+  return angle < .1 + 4 * seconds && residual < Math.min(1.2, .37 + 8 * seconds)
 }
 
 export class PlacementSession {
@@ -35,7 +38,11 @@ export class PlacementSession {
   get trusted() { return Boolean(this.last && !this.gap && !this.requiresRescan) }
 
   interrupt(reason, time) {
-    if (this.gap || this.requiresRescan) return
+    if (this.requiresRescan || !this.last) return
+    if (this.gap) {
+      this.gap.pending = null
+      return
+    }
     this.gap = { since: time, reason }
     this.report('隐藏', time, { reason })
   }
@@ -61,8 +68,7 @@ export class PlacementSession {
       if (this.gap) this.gap.pending = null
       return false
     }
-    const scale = this.surface?.distance || 1
-    if (!this.gap && !plausible(this.last, world, time, scale, this.velocity)) {
+    if (!this.gap && !plausible(this.last, world, time, this.velocity)) {
       this.interrupt('位姿突跳', time)
       return false
     }
@@ -74,7 +80,7 @@ export class PlacementSession {
         if (evidence) this.report('恢复证据不足', time, evidence)
         return false
       }
-      if (!gap.pending || !plausible(gap.pending, world, time, scale)) {
+      if (!gap.pending || !plausible(gap.pending, world, time)) {
         gap.pending = { world: world.clone(), time }
         return false
       }
@@ -101,7 +107,7 @@ export class PlacementSession {
   }
 
   place(surface, point, time) {
-    if (!this.trusted || this.anchor || this.surface !== surface) return null
+    if (!this.trusted || this.anchor || !surface || this.surface !== surface) return null
     this.anchor = { id: this.id + '-A' + ++this.serial, map: this.map,
       matrix: placement(point, surface.plane.normal) }
     this.report('放置', time, { matrix: this.anchor.matrix.toArray() })

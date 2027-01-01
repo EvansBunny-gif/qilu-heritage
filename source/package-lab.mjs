@@ -13,7 +13,8 @@ writeFileSync(out('.nojekyll'),'')
 copyFileSync(alva,out('vendor/alva_ar.js'))
 writeFileSync(out('NOTICE.txt'),readFileSync('vendor/NOTICE.txt','utf8').replace(/M06(?:-S\d+)?/g,'M06-S8')
   + '\n设计参考：Copyright 2022 8th Wall, Inc. A-Frame: Tap to Place Ground（MIT）。本包使用 Three.js 等价实现。\n'
-  + 'https://github.com/8thwall/aframe-world-effects-example/tree/582b28a94182f0243346f1c22df4b49091dbf2ad\n')
+  + 'https://github.com/8thwall/aframe-world-effects-example/tree/582b28a94182f0243346f1c22df4b49091dbf2ad\n'
+  + '虚拟地面点击组件改编自 src/tap-place.js，许可见 source/ar/8thwall-LICENSE.txt。\n')
 cpSync('vendor/AlvaAR/src',out('source/AlvaAR/src'),{recursive:true})
 for(const name of ['README.md','LICENSE']) copyFileSync('vendor/AlvaAR/'+name,out('source/AlvaAR/'+name))
 copyFileSync('node_modules/three/LICENSE',out('source/three-LICENSE.txt'))
